@@ -1,0 +1,9 @@
+extends: existence
+message: "Avoid vague phrasing '%s'; use exact technical terminology."
+level: suggestion
+ignorecase: true
+tokens:
+  - simply
+  - obviously
+  - just
+  - basically

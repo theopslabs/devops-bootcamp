@@ -1,0 +1,4 @@
+# Hadolint configuration for strict container security baselines
+failure-threshold: warning
+strict-labels: false
+ignored: []

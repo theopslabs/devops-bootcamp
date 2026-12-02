@@ -1,0 +1,142 @@
+name: CI Quality Gate
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+
+# Principle of least privilege for repository GITHUB_TOKEN
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  markdownlint:
+    name: Lint Documentation (markdownlint)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run markdownlint-cli2
+        uses: DavidAnson/markdownlint-cli2-action@v19
+        with:
+          globs: |
+            **/*.md
+            !**/node_modules/**
+            !**/.git/**
+
+  vale:
+    name: Docs-as-Code Prose Lint (Vale)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run Vale style checks
+        uses: errata-ai/vale-action@v2
+        with:
+          files: '["docs", "syllabus", "README.md"]'
+          fail_on_error: true
+
+  hadolint:
+    name: Lint Dockerfiles (hadolint)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Lint Dockerfiles excluding intentional broken-cluster fixtures
+        run: |
+          set -euo pipefail
+          mapfile -t dockerfiles < <(find . -type f \( -name "Dockerfile" -o -name "Dockerfile.*" \) -not -path "*/broken-*" -not -path "*/.git/*")
+          if [ "${#dockerfiles[@]}" -eq 0 ]; then
+            echo "No Dockerfiles present yet; skipping hadolint."
+            exit 0
+          fi
+          for df in "${dockerfiles[@]}"; do
+            echo "Linting ${df}..."
+            docker run --rm -i \
+              -v "${PWD}/.hadolint.yaml:/.config/hadolint.yaml:ro" \
+              ghcr.io/hadolint/hadolint:v2.12.0 < "${df}"
+          done
+
+  checkov:
+    name: IaC Policy Scan (Checkov)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run Checkov across IaC files
+        uses: bridgecrewio/checkov-action@v12
+        with:
+          directory: .
+          skip_path: broken-
+          framework: terraform,kubernetes,github_actions,dockerfile,ansible
+          soft_fail: false
+          output_format: cli
+
+  trivy:
+    name: Misconfig & Secret Scan (Trivy)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run Trivy config and secret scan
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: misconfig,secret
+          skip-dirs: "**/broken-*"
+          severity: HIGH,CRITICAL
+          exit-code: "1"
+          format: table
+
+  write-the-docs-gate:
+    name: Verify Write-the-Docs Deliverable Gate
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Require updated docs/ deliverable when infrastructure files change
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          changed_files="$(git diff --name-only "origin/${BASE_REF}...HEAD")"
+          echo "Changed files:"
+          echo "${changed_files}"
+
+          if echo "${changed_files}" | grep -qE '^(src|infra|k8s|helm|kustomize|terraform|packer|ansible|workspaces)/|Dockerfile'; then
+            if ! echo "${changed_files}" | grep -qE '^docs/(adr|runbooks|architecture|guides|prr|modules|whitepaper)/[0-9]{3}-.*\.md$'; then
+              echo "ERROR: Infrastructure/code changes detected without an updated specification in docs/{adr,runbooks,architecture,guides,prr,modules,whitepaper}/00X-*.md."
+              exit 1
+            fi
+          fi
+          echo "Write-the-Docs gate passed."
